@@ -417,8 +417,8 @@ impl DirListing {
             if file_name == IGNORE_MARKER {
                 listing.has_ignore_marker = true;
             } else if file_name == "Cargo.toml" {
-                listing.has_manifest = file_type.is_file()
-                    || (file_type.is_symlink() && entry_path.is_file());
+                listing.has_manifest =
+                    file_type.is_file() || (file_type.is_symlink() && entry_path.is_file());
             }
             listing.entries.push((entry_path, file_type));
         }
