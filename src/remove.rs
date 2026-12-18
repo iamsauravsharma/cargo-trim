@@ -95,8 +95,10 @@ pub(crate) fn remove_git_crates(list: &[CrateMetaData]) -> (u64, usize) {
     let mut size_cleaned = 0;
     let mut crate_removed = 0;
     for crate_metadata in list {
+        // measure before removal, the paths are gone afterwards
+        let size = crate_metadata.size();
         if remove_crate(crate_metadata, &[]) {
-            size_cleaned += crate_metadata.size();
+            size_cleaned += size;
             crate_removed += 1;
         }
     }
@@ -169,8 +171,10 @@ impl RegistryDir {
         let mut size_cleaned = 0;
         let mut crate_removed = 0;
         for crate_metadata in crate_metadata_list {
+            // measure before removal, the paths are gone afterwards
+            let size = crate_metadata.size();
             if self.remove_crate(crate_metadata)? {
-                size_cleaned += crate_metadata.size();
+                size_cleaned += size;
                 crate_removed += 1;
             }
         }

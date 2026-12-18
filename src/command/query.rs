@@ -3,13 +3,13 @@ use std::collections::HashSet;
 use anyhow::Result;
 use clap::{Args, Parser};
 
+use super::context::Context;
 use super::git::query_size_git;
 use super::registry::query_size_registry;
 use super::target::query_size_target;
 use super::utils::{print_dash, query_full_width, query_print};
-use crate::config_file::ConfigFile;
 use crate::dir_path::DirPath;
-use crate::list_crate::CrateList;
+use crate::installed::CrateMetaData;
 use crate::utils::{convert_pretty, get_inode_handled_size};
 
 /// Show size of cache and target folders
@@ -66,21 +66,17 @@ impl Parts {
 }
 
 impl Query {
-    pub(super) fn run(
-        &self,
-        dir_path: &DirPath,
-        crate_list: &CrateList,
-        config_file: &ConfigFile,
-    ) -> Result<()> {
+    pub(super) fn run(&self, context: &Context) -> Result<()> {
+        let dir_path = context.dir_path();
         let mut parts = Vec::new();
         if self.parts.bin() {
-            parts.push(query_size_bin(dir_path, crate_list));
+            parts.push(query_size_bin(dir_path, context.installed_bin()?));
         }
         if self.parts.registry() {
-            parts.push(query_size_registry(dir_path, crate_list));
+            parts.push(query_size_registry(dir_path, context.installed_registry()?));
         }
         if self.parts.git() {
-            parts.push(query_size_git(dir_path, crate_list));
+            parts.push(query_size_git(dir_path, context.installed_git()?));
         }
         // a single part already shows its own total
         if parts.len() > 1 {
@@ -88,7 +84,7 @@ impl Query {
             print_dash(query_full_width());
         }
         if self.parts.target() {
-            query_size_target(config_file)?;
+            query_size_target(context.config_file())?;
             print_dash(query_full_width());
         }
         Ok(())
@@ -96,13 +92,10 @@ impl Query {
 }
 
 /// print and return size of .cargo/bin binaries
-fn query_size_bin(dir_path: &DirPath, crate_list: &CrateList) -> u64 {
+fn query_size_bin(dir_path: &DirPath, installed: &[CrateMetaData]) -> u64 {
     let size = get_inode_handled_size(dir_path.bin_dir(), &mut HashSet::new()).unwrap_or(0_u64);
     query_print(
-        &format!(
-            "Total size of {} .cargo/bin binary:",
-            crate_list.bin().len()
-        ),
+        &format!("Total size of {} .cargo/bin binary:", installed.len()),
         &convert_pretty(size),
     );
     print_dash(query_full_width());

@@ -6,13 +6,15 @@ use clap::Parser;
 
 use super::DryRun;
 use super::clean::{Cache, CrateSelection, clean_crates, light_cleanup};
+use super::context::Context;
 use super::utils::{count_in, print_dash, query_full_width, query_print};
 use crate::color::Paint as _;
 use crate::dir_path::DirPath;
+use crate::installed::CrateMetaData;
 use crate::list_crate::{CrateList, Selection};
 use crate::output::info;
-use crate::remove::{RegistryDir, remove_path};
-use crate::utils::{convert_pretty, get_size};
+use crate::remove::remove_path;
+use crate::utils::{convert_pretty, get_size, get_size_except};
 
 /// Operate only on registry cache
 #[derive(Debug, Parser)]
@@ -31,31 +33,19 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    pub(super) fn run(
-        &self,
-        dir_path: &DirPath,
-        crate_list: &CrateList,
-        registry_dir: &mut RegistryDir,
-        directory_is_empty: bool,
-    ) -> Result<()> {
+    pub(super) fn run(&self, context: &Context) -> Result<()> {
+        let dir_path = context.dir_path();
+        if self.light_cleanup && (self.all || self.selection.is_chosen()) {
+            // state crates as they were before light cleanup removes sources
+            context.crate_list()?;
+        }
         if self.light_cleanup {
             light_cleanup(Cache::Registry, dir_path);
         }
-        self.selection.clean(
-            Cache::Registry,
-            registry_dir,
-            crate_list,
-            directory_is_empty,
-        )?;
+        self.selection.clean(Cache::Registry, context)?;
         if self.all {
-            clean_crates(
-                Cache::Registry,
-                "",
-                registry_dir,
-                crate_list,
-                Selection::All,
-            )?;
-            clear_empty_index(dir_path, crate_list)?;
+            clean_crates(Cache::Registry, "", context, Selection::All)?;
+            clear_empty_index(dir_path, context.crate_list()?)?;
         }
         Ok(())
     }
@@ -102,9 +92,20 @@ pub(super) fn clear_empty_index(dir_path: &DirPath, crate_list: &CrateList) -> R
 }
 
 // Query size of registry
-pub(super) fn query_size_registry(dir_path: &DirPath, crate_list: &CrateList) -> u64 {
-    let installed = crate_list.registry(Selection::Installed);
-    let registry_dir_size = get_size(dir_path.registry_dir()).unwrap_or(0);
+pub(super) fn query_size_registry(dir_path: &DirPath, installed: &[CrateMetaData]) -> u64 {
+    let (cache_dir, index_dir, src_dir) = (
+        dir_path.cache_dir(),
+        dir_path.index_dir(),
+        dir_path.src_dir(),
+    );
+    // measure every part once and build total from them
+    let cache_size = get_size(cache_dir).unwrap_or(0);
+    let index_size = get_size(index_dir).unwrap_or(0);
+    let src_size = get_size(src_dir).unwrap_or(0);
+    let registry_dir_size = cache_size
+        + index_size
+        + src_size
+        + get_size_except(dir_path.registry_dir(), &[cache_dir, index_dir, src_dir]);
     query_print(
         &format!("Total size of {} .cargo/registry crates:", installed.len()),
         &convert_pretty(registry_dir_size),
@@ -112,20 +113,20 @@ pub(super) fn query_size_registry(dir_path: &DirPath, crate_list: &CrateList) ->
     query_print(
         &format!(
             "   \u{251c} Size of {} .cargo/registry/cache folder",
-            count_in(&installed, dir_path.cache_dir())
+            count_in(installed, cache_dir)
         ),
-        &convert_pretty(get_size(dir_path.cache_dir()).unwrap_or(0_u64)),
+        &convert_pretty(cache_size),
     );
     query_print(
         "   \u{251c} Size of .cargo/registry/index folder",
-        &convert_pretty(get_size(dir_path.index_dir()).unwrap_or(0_u64)),
+        &convert_pretty(index_size),
     );
     query_print(
         &format!(
             "   \u{2514} Size of {} .cargo/registry/src folder",
-            count_in(&installed, dir_path.src_dir())
+            count_in(installed, src_dir)
         ),
-        &convert_pretty(get_size(dir_path.src_dir()).unwrap_or(0_u64)),
+        &convert_pretty(src_size),
     );
     print_dash(query_full_width());
     registry_dir_size

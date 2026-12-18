@@ -5,11 +5,9 @@ use std::{fs, io};
 use anyhow::{Context as _, Result};
 use semver::Version;
 
-use crate::config_file::ConfigFile;
-use crate::dir_path::DirPath;
 use crate::filter::CrateFilter;
-use crate::installed::{self, CrateMetaData, Sources};
-use crate::lock_file::{self, CargoLockFiles};
+use crate::installed::CrateMetaData;
+use crate::lock_file::UsedCrates;
 
 /// state of an installed crate, a crate without any state is only installed
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,8 +24,6 @@ pub(crate) enum CrateState {
 /// crates to select out of crate list
 #[derive(Clone, Copy)]
 pub(crate) enum Selection {
-    /// every installed crate, including kept ones
-    Installed,
     /// every crate which can be cleaned
     All,
     /// old crates which can be cleaned
@@ -66,7 +62,7 @@ impl ListedCrate {
     /// check if crate is in states asked by selection, ignoring filter
     fn has_states_of(&self, selection: Selection) -> bool {
         match selection {
-            Selection::Installed | Selection::All | Selection::Kept => true,
+            Selection::All | Selection::Kept => true,
             Selection::Old => self.is(CrateState::Old),
             Selection::Orphan => self.is(CrateState::Orphan),
             Selection::OldOrphan => self.is(CrateState::Old) && self.is(CrateState::Orphan),
@@ -75,50 +71,37 @@ impl ListedCrate {
 
     fn is_selected(&self, selection: Selection) -> bool {
         match selection {
-            Selection::Installed => true,
             Selection::Kept => self.is(CrateState::Kept),
             _ => !self.is(CrateState::Kept) && self.has_states_of(selection),
         }
     }
 }
 
-/// struct to store all installed crates with their state
+/// installed registry and git crates with their state
 pub(crate) struct CrateList {
-    bin: Vec<CrateMetaData>,
     registry: Vec<ListedCrate>,
     git: Vec<ListedCrate>,
-    cargo_lock_files: CargoLockFiles,
 }
 
 impl CrateList {
-    /// create list of all installed crates along with their state
-    pub(crate) fn create_list(
-        dir_path: &DirPath,
-        config_file: &ConfigFile,
-        sources: &Sources,
+    /// state every installed crate from crates used by Cargo.lock files, the
+    /// latest revision of git dbs and filter
+    pub(crate) fn new(
+        installed_registry: &[CrateMetaData],
+        installed_git: &[CrateMetaData],
+        used: &UsedCrates,
+        db_dir: &Path,
+        filter: &CrateFilter,
     ) -> Result<Self> {
-        let (cargo_lock_files, used_registry, used_git) =
-            lock_file::used_crates(config_file, sources)?;
         Ok(Self {
-            bin: installed::installed_bin(dir_path.bin_dir())?,
-            registry: list_registry(
-                installed::installed_registry(dir_path.src_dir(), dir_path.cache_dir())?,
-                &used_registry,
-                config_file.filter(),
-            ),
+            registry: list_registry(installed_registry.to_vec(), used.registry(), filter),
             git: list_git(
-                installed::installed_git(dir_path.checkout_dir(), dir_path.db_dir())?,
-                &used_git,
-                &latest_revs(dir_path.db_dir())?,
-                config_file.filter(),
+                installed_git.to_vec(),
+                used.git(),
+                &latest_revs(db_dir)?,
+                filter,
             ),
-            cargo_lock_files,
         })
-    }
-
-    /// provide list of installed bin
-    pub(crate) fn bin(&self) -> &[CrateMetaData] {
-        &self.bin
     }
 
     /// provide registry crates matching selection
@@ -141,11 +124,6 @@ impl CrateList {
     /// from cleaning
     pub(crate) fn git_kept(&self, selection: Selection) -> usize {
         kept_count(&self.git, selection)
-    }
-
-    /// List Cargo.lock file
-    pub(crate) fn cargo_lock_files(&self) -> &CargoLockFiles {
-        &self.cargo_lock_files
     }
 }
 
@@ -390,7 +368,6 @@ mod tests {
                 .filter(|listed| listed.is_selected(selection))
                 .count()
         };
-        assert_eq!(selected(Selection::Installed), 2);
         assert_eq!(selected(Selection::All), 1);
         assert_eq!(selected(Selection::Kept), 1);
         // serde 1.0.0 is old and orphan but kept

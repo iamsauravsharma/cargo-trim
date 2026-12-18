@@ -1,10 +1,11 @@
 use anyhow::Result;
 use clap::Args;
 
+use super::context::Context;
 use super::utils::{confirm_orphan_clean, print_removed};
 use crate::dir_path::DirPath;
-use crate::list_crate::{CrateList, Selection};
-use crate::remove::{RegistryDir, delete_folder, delete_index_cache, remove_git_crates};
+use crate::list_crate::Selection;
+use crate::remove::{delete_folder, delete_index_cache, remove_git_crates};
 
 /// Part of cargo cache a command operates on
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,23 +62,22 @@ pub(super) struct CrateSelection {
 }
 
 impl CrateSelection {
+    /// whether any selection is chosen
+    pub(super) fn is_chosen(&self) -> bool {
+        self.old || self.old_orphan || self.orphan
+    }
+
     /// clean crates of every chosen selection in cache, orphan selections are
     /// confirmed first when no project directory is set
-    pub(super) fn clean(
-        &self,
-        cache: Cache,
-        registry_dir: &mut RegistryDir,
-        crate_list: &CrateList,
-        directory_is_empty: bool,
-    ) -> Result<()> {
+    pub(super) fn clean(&self, cache: Cache, context: &Context) -> Result<()> {
         let choices = [
             (self.old, Selection::Old, "old", false),
             (self.old_orphan, Selection::OldOrphan, "old orphan", true),
             (self.orphan, Selection::Orphan, "orphan", true),
         ];
         for (chosen, selection, kind, is_orphan) in choices {
-            if chosen && (!is_orphan || confirm_orphan_clean(directory_is_empty)?) {
-                clean_crates(cache, kind, registry_dir, crate_list, selection)?;
+            if chosen && (!is_orphan || confirm_orphan_clean(context.directory_is_empty())?) {
+                clean_crates(cache, kind, context, selection)?;
             }
         }
         Ok(())
@@ -89,14 +89,15 @@ impl CrateSelection {
 pub(super) fn clean_crates(
     cache: Cache,
     kind: &str,
-    registry_dir: &mut RegistryDir,
-    crate_list: &CrateList,
+    context: &Context,
     selection: Selection,
 ) -> Result<()> {
+    let crate_list = context.crate_list()?;
     let (mut size, mut count, mut kept) = (0, 0, 0);
     if cache.has_registry() {
-        let (registry_size, registry_count) =
-            registry_dir.remove_crate_list(&crate_list.registry(selection))?;
+        let (registry_size, registry_count) = context
+            .registry_dir()?
+            .remove_crate_list(&crate_list.registry(selection))?;
         size += registry_size;
         count += registry_count;
         kept += crate_list.registry_kept(selection);

@@ -170,29 +170,39 @@ fn read_content(
     Ok((present_crate_registry, present_crate_git))
 }
 
-/// list Cargo.lock files of every project directory along with the registry
-/// and git crates they use, both lists sorted
-pub(crate) fn used_crates(
-    config_file: &ConfigFile,
-    sources: &Sources,
-) -> Result<(CargoLockFiles, Vec<CrateMetaData>, Vec<CrateMetaData>)> {
-    let mut used_crate_registry = Vec::new();
-    let mut used_crate_git = Vec::new();
-    let mut cargo_lock_files = CargoLockFiles::new();
-    let config_directory = config_file.directory().clone();
-    // read a Cargo.lock file and determine out a used registry and git crate
-    for path in &config_directory {
-        let list_cargo_locks = config_file.list_cargo_locks(Path::new(path))?;
-        let (mut registry_crate, mut git_crate) = read_content(list_cargo_locks.paths(), sources)?;
-        cargo_lock_files.append(list_cargo_locks);
-        used_crate_registry.append(&mut registry_crate);
-        used_crate_git.append(&mut git_crate);
+/// registry and git crates used by Cargo.lock files, both lists sorted
+pub(crate) struct UsedCrates {
+    registry: Vec<CrateMetaData>,
+    git: Vec<CrateMetaData>,
+}
+
+impl UsedCrates {
+    pub(crate) fn registry(&self) -> &[CrateMetaData] {
+        &self.registry
     }
-    used_crate_registry.sort();
-    used_crate_registry.dedup();
-    used_crate_git.sort();
-    used_crate_git.dedup();
-    Ok((cargo_lock_files, used_crate_registry, used_crate_git))
+
+    pub(crate) fn git(&self) -> &[CrateMetaData] {
+        &self.git
+    }
+}
+
+/// list Cargo.lock files of every project directory
+pub(crate) fn find_lock_files(config_file: &ConfigFile) -> Result<CargoLockFiles> {
+    let mut cargo_lock_files = CargoLockFiles::new();
+    for path in config_file.directory() {
+        cargo_lock_files.append(config_file.list_cargo_locks(Path::new(path))?);
+    }
+    Ok(cargo_lock_files)
+}
+
+/// read Cargo.lock files to find out used registry and git crates
+pub(crate) fn used_crates(cargo_lock_paths: &[PathBuf], sources: &Sources) -> Result<UsedCrates> {
+    let (mut registry, mut git) = read_content(cargo_lock_paths, sources)?;
+    registry.sort();
+    registry.dedup();
+    git.sort();
+    git.dedup();
+    Ok(UsedCrates { registry, git })
 }
 
 #[cfg(test)]
