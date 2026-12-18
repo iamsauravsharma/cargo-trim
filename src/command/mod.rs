@@ -2,19 +2,20 @@ use anyhow::Result;
 use clap::{Args, Parser, ValueEnum};
 
 use self::clean::{Cache, CrateSelection, clean_crates, light_cleanup};
-use self::utils::{query_full_width, query_print, source_name_max_width};
+use self::context::Context;
+use self::utils::{query_full_width, query_print};
 use crate::color::{ColorChoice, Paint as _};
 use crate::command::registry::clear_empty_index;
 use crate::command::target::clean_all_target;
 use crate::config_file::ConfigFile;
 use crate::dir_path::DirPath;
-use crate::installed::Sources;
-use crate::list_crate::{CrateList, Selection};
+use crate::list_crate::Selection;
 use crate::output::{self, outcome, verbose};
-use crate::remove::{RegistryDir, delete_index_cache, remove_path};
+use crate::remove::{delete_index_cache, remove_path};
 
 mod clean;
 mod config;
+mod context;
 mod gc;
 mod git;
 mod list;
@@ -71,34 +72,21 @@ pub(super) struct DryRun {
 }
 
 impl SubCommand {
-    fn run(
-        &self,
-        dir_path: &DirPath,
-        config_file: &mut ConfigFile,
-        sources: &Sources,
-        crate_list: &CrateList,
-        registry_dir: &mut RegistryDir,
-    ) -> Result<()> {
-        let directory_is_empty = config_file.directory().is_empty();
+    fn run(&self, context: &mut Context) -> Result<()> {
         match self {
-            Self::Config(config) => config.run(config_file, dir_path.config_file())?,
-            Self::List(list) => {
-                let max_width = source_name_max_width(sources);
-                list.run(crate_list, max_width, directory_is_empty);
+            Self::Config(config) => {
+                config.run(context.config_file(), context.dir_path().config_file())?;
             }
-            Self::Query(query) => query.run(dir_path, crate_list, config_file)?,
-            Self::Top(top) => top.run(crate_list, sources, config_file)?,
-            Self::Gc(gc) => gc.run(dir_path)?,
-            Self::Update(update) => update.run(crate_list.cargo_lock_files().paths())?,
-            Self::Set(set) => set.run(config_file)?,
-            Self::Unset(unset) => unset.run(config_file)?,
-            Self::Git(git) => {
-                git.run(dir_path, crate_list, registry_dir, directory_is_empty)?;
-            }
-            Self::Registry(registry) => {
-                registry.run(dir_path, crate_list, registry_dir, directory_is_empty)?;
-            }
-            Self::Target(target) => target.run(config_file)?,
+            Self::List(list) => list.run(context)?,
+            Self::Query(query) => query.run(context)?,
+            Self::Top(top) => top.run(context)?,
+            Self::Gc(gc) => gc.run(context.dir_path())?,
+            Self::Update(update) => update.run(context.lock_files()?.paths())?,
+            Self::Set(set) => set.run(context.config_file_mut())?,
+            Self::Unset(unset) => unset.run(context.config_file_mut())?,
+            Self::Git(git) => git.run(context)?,
+            Self::Registry(registry) => registry.run(context)?,
+            Self::Target(target) => target.run(context.config_file())?,
         }
         Ok(())
     }
@@ -237,36 +225,31 @@ impl Command {
         // apply before building crate list so this run uses the overrides
         self.apply_overrides(&mut config_file)?;
         verbose!("Project directories: {:?}", config_file.directory());
+        let mut context = Context::new(dir_path, config_file);
 
-        let sources = Sources::new(dir_path.index_dir(), dir_path.db_dir())?;
-        let crate_list = CrateList::create_list(&dir_path, &config_file, &sources)?;
-        verbose!(
-            "Found {} Cargo.lock file(s), {} registry and {} git crate(s) installed",
-            crate_list.cargo_lock_files().paths().len(),
-            crate_list.registry(Selection::Installed).len(),
-            crate_list.git(Selection::Installed).len(),
-        );
-
-        self.run_maintenance(&dir_path);
-
-        // read registry index caches only after maintenance which may remove
-        // them
-        let mut registry_dir = RegistryDir::new(
-            dir_path.index_dir(),
-            &crate_list.registry(Selection::Installed),
-        )?;
-        self.run_clean(&dir_path, &config_file, &crate_list, &mut registry_dir)?;
+        if self.has_maintenance() && self.has_crate_work() {
+            // a light cleanup or wipe may remove registry indexes and git dbs
+            // which tell which crates are used and which are old, so state
+            // crates before them
+            context.crate_list()?;
+        }
+        self.run_maintenance(context.dir_path());
+        self.run_clean(&context)?;
 
         if let Some(sub_command) = &self.sub {
-            sub_command.run(
-                &dir_path,
-                &mut config_file,
-                &sources,
-                &crate_list,
-                &mut registry_dir,
-            )?;
+            sub_command.run(&mut context)?;
         }
         Ok(())
+    }
+
+    /// whether light cleanup or wipe is asked
+    fn has_maintenance(&self) -> bool {
+        self.light_cleanup || self.wipe.as_ref().is_some_and(|wipe| !wipe.is_empty())
+    }
+
+    /// whether anything after maintenance may work on the crate list
+    fn has_crate_work(&self) -> bool {
+        self.all || self.selection.is_chosen() || self.sub.is_some()
     }
 
     /// apply config values given for this run only
@@ -304,20 +287,12 @@ impl Command {
 
     /// clean chosen crates, and with `--all` also empty indexes and target
     /// folders
-    fn run_clean(
-        &self,
-        dir_path: &DirPath,
-        config_file: &ConfigFile,
-        crate_list: &CrateList,
-        registry_dir: &mut RegistryDir,
-    ) -> Result<()> {
-        let directory_is_empty = config_file.directory().is_empty();
-        self.selection
-            .clean(Cache::Every, registry_dir, crate_list, directory_is_empty)?;
+    fn run_clean(&self, context: &Context) -> Result<()> {
+        self.selection.clean(Cache::Every, context)?;
         if self.all {
-            clean_crates(Cache::Every, "", registry_dir, crate_list, Selection::All)?;
-            clear_empty_index(dir_path, crate_list)?;
-            clean_all_target(config_file)?;
+            clean_crates(Cache::Every, "", context, Selection::All)?;
+            clear_empty_index(context.dir_path(), context.crate_list()?)?;
+            clean_all_target(context.config_file())?;
         }
         Ok(())
     }

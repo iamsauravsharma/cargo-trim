@@ -70,6 +70,20 @@ pub(crate) fn get_size(path: &Path) -> Result<u64> {
     Ok(total_size)
 }
 
+/// size of everything inside dir except the given entries of it, so a total
+/// can be built from parts already measured without measuring them again
+pub(crate) fn get_size_except(dir: &Path, measured: &[&Path]) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| !measured.contains(&path.as_path()))
+        .map(|path| get_size(&path).unwrap_or(0))
+        .sum()
+}
+
 ///  get accurate bin size
 pub(crate) fn get_inode_handled_size(path: &Path, inodes: &mut HashSet<u64>) -> Result<u64> {
     let mut total_size = 0;

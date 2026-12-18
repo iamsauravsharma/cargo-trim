@@ -1,7 +1,9 @@
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::str::FromStr as _;
 use std::{fmt, fs, io};
 
@@ -10,6 +12,7 @@ use semver::Version;
 use serde::Deserialize;
 use url::Url;
 
+use crate::output::verbose;
 use crate::utils::{get_size, split_name_version};
 
 /// installed crate. A crate present in several cache folders, such as registry
@@ -19,7 +22,9 @@ use crate::utils::{get_size, split_name_version};
 pub(crate) struct CrateMetaData {
     name: String,
     version: Option<Version>,
-    size: u64,
+    /// total size of paths, measured on first use and shared by every clone
+    /// so a crate is measured at most once
+    size: Rc<OnceCell<u64>>,
     source: Option<String>,
     paths: Vec<PathBuf>,
 }
@@ -29,28 +34,26 @@ impl CrateMetaData {
         Self {
             name,
             version,
-            size: 0,
+            size: Rc::default(),
             source,
             paths: Vec::new(),
         }
     }
 
-    /// crate found at path, with size of path
+    /// crate found at path, its size is measured only when asked for
     fn located(
         name: String,
         version: Option<Version>,
         source: Option<String>,
         path: PathBuf,
-    ) -> Result<Self> {
-        let size =
-            get_size(&path).with_context(|| format!("failed to get size of {}", path.display()))?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             name,
             version,
-            size,
+            size: Rc::default(),
             source,
             paths: vec![path],
-        })
+        }
     }
 
     pub(crate) fn name(&self) -> &String {
@@ -61,8 +64,20 @@ impl CrateMetaData {
         self.version.as_ref()
     }
 
+    /// total size of every path, a path which cannot be measured counts as
+    /// empty
     pub(crate) fn size(&self) -> u64 {
-        self.size
+        *self.size.get_or_init(|| {
+            self.paths
+                .iter()
+                .map(|path| {
+                    get_size(path).unwrap_or_else(|error| {
+                        verbose!("Failed to get size of {}: {error}", path.display());
+                        0
+                    })
+                })
+                .sum()
+        })
     }
 
     pub(crate) fn source(&self) -> Option<&String> {
@@ -193,7 +208,7 @@ pub(crate) fn installed_bin(bin_dir: &Path) -> Result<Vec<CrateMetaData>> {
     if bin_dir.is_dir() {
         for entry in fs::read_dir(bin_dir).context("failed to read bin directory")? {
             let path = entry?.path();
-            installed.push(CrateMetaData::located(dir_name(&path)?, None, None, path)?);
+            installed.push(CrateMetaData::located(dir_name(&path)?, None, None, path));
         }
     }
     Ok(merge(installed))
@@ -213,7 +228,7 @@ pub(crate) fn installed_registry(src_dir: &Path, cache_dir: &Path) -> Result<Vec
                     Some(version),
                     Some(source.clone()),
                     path,
-                )?);
+                ));
             }
         }
     }
@@ -235,13 +250,13 @@ pub(crate) fn installed_git(checkout_dir: &Path, db_dir: &Path) -> Result<Vec<Cr
                 None,
                 Some(source.clone()),
                 path,
-            )?);
+            ));
         }
     }
     for path in sub_dirs(db_dir)? {
         let source = dir_name(&path)?;
         let name = format!("{}-HEAD", repo_name(&source)?);
-        installed.push(CrateMetaData::located(name, None, Some(source), path)?);
+        installed.push(CrateMetaData::located(name, None, Some(source), path));
     }
     Ok(merge(installed))
 }
@@ -253,7 +268,12 @@ fn merge(mut crates: Vec<CrateMetaData>) -> Vec<CrateMetaData> {
     for crate_metadata in crates {
         match merged.last_mut() {
             Some(last) if *last == crate_metadata => {
-                last.size += crate_metadata.size;
+                // a known size stays known, otherwise merged entry measures
+                // every path once asked
+                last.size = match (last.size.get(), crate_metadata.size.get()) {
+                    (Some(size), Some(other)) => Rc::new(OnceCell::from(size + other)),
+                    _ => Rc::default(),
+                };
                 last.paths.extend(crate_metadata.paths);
             }
             _ => merged.push(crate_metadata),
@@ -314,8 +334,10 @@ fn fetch_head_url(fetch_head_file: &Path) -> Result<Option<Url>> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::OnceCell;
     use std::cmp::Ordering;
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     use semver::Version;
 
@@ -325,7 +347,7 @@ mod tests {
         CrateMetaData {
             name: name.to_string(),
             version: Some(Version::parse(version).unwrap()),
-            size,
+            size: Rc::new(OnceCell::from(size)),
             source: Some(source.to_string()),
             paths: vec![PathBuf::from(format!("/{source}/{name}-{version}-{size}"))],
         }

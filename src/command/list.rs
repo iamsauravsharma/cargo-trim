@@ -1,8 +1,15 @@
+use std::path::PathBuf;
+
+use anyhow::Result;
 use clap::Parser;
 
-use super::utils::{NO_DIRECTORY_WARNING, crate_list_type, crate_name_max_width};
+use super::context::Context;
+use super::utils::{
+    NO_DIRECTORY_WARNING, crate_list_type, crate_name_max_width, source_name_max_width,
+};
 use crate::color::Paint as _;
-use crate::list_crate::{CrateList, Selection};
+use crate::installed::CrateMetaData;
+use crate::list_crate::Selection;
 
 /// List crates and projects
 #[derive(Debug, Parser)]
@@ -44,83 +51,83 @@ pub(crate) struct List {
 }
 
 impl List {
-    pub(super) fn run(
-        &self,
-        crate_list: &CrateList,
-        source_url_max_width: usize,
-        directory_is_empty: bool,
-    ) {
+    pub(super) fn run(&self, context: &Context) -> Result<()> {
+        // location column fits every source name, read only when a crate
+        // table is printed
+        let width = || context.sources().map(source_name_max_width);
         if self.all {
-            crate_list_type(
-                crate_list.bin(),
-                source_url_max_width,
-                crate_name_max_width(crate_list.bin()),
-                "INSTALLED BIN",
-            );
-            list_selection(
-                crate_list,
-                Selection::Installed,
+            let bin = context.installed_bin()?;
+            crate_list_type(bin, width()?, crate_name_max_width(bin), "INSTALLED BIN");
+            // every installed crate is listed so no state is needed
+            print_crates(
+                context.installed_registry()?,
+                context.installed_git()?,
                 "INSTALLED ",
-                source_url_max_width,
+                width()?,
             );
         }
         if self.old {
-            list_selection(crate_list, Selection::Old, "OLD ", source_url_max_width);
+            list_selection(context, Selection::Old, "OLD ", width()?)?;
         }
         if self.old_orphan {
-            list_selection(
-                crate_list,
-                Selection::OldOrphan,
-                "OLD+ORPHAN ",
-                source_url_max_width,
-            );
+            list_selection(context, Selection::OldOrphan, "OLD+ORPHAN ", width()?)?;
             // print warning if no directory present in config file
-            if directory_is_empty {
+            if context.directory_is_empty() {
                 println!("{}", NO_DIRECTORY_WARNING.yellow());
             }
         }
         if self.orphan {
-            list_selection(
-                crate_list,
-                Selection::Orphan,
-                "ORPHAN ",
-                source_url_max_width,
-            );
+            list_selection(context, Selection::Orphan, "ORPHAN ", width()?)?;
             // print warning if directory config is empty
-            if directory_is_empty {
+            if context.directory_is_empty() {
                 println!("{}", NO_DIRECTORY_WARNING.yellow());
             }
         }
         if self.kept {
-            list_selection(crate_list, Selection::Kept, "KEPT ", source_url_max_width);
+            list_selection(context, Selection::Kept, "KEPT ", width()?)?;
         }
         if self.project {
-            list_projects(crate_list);
+            list_projects(context.lock_files()?.paths());
         }
+        Ok(())
     }
 }
 
 /// list registry and git crates of a selection
-fn list_selection(crate_list: &CrateList, selection: Selection, label: &str, first_width: usize) {
-    let registry = crate_list.registry(selection);
-    let git = crate_list.git(selection);
-    let second_width = crate_name_max_width(registry.iter().chain(&git));
+fn list_selection(
+    context: &Context,
+    selection: Selection,
+    label: &str,
+    first_width: usize,
+) -> Result<()> {
+    let crate_list = context.crate_list()?;
+    print_crates(
+        &crate_list.registry(selection),
+        &crate_list.git(selection),
+        label,
+        first_width,
+    );
+    Ok(())
+}
+
+/// print tables of registry and git crates sharing a crate column width
+fn print_crates(
+    registry: &[CrateMetaData],
+    git: &[CrateMetaData],
+    label: &str,
+    first_width: usize,
+) {
+    let second_width = crate_name_max_width(registry.iter().chain(git));
     crate_list_type(
-        &registry,
+        registry,
         first_width,
         second_width,
         &format!("REGISTRY {label}CRATE"),
     );
-    crate_list_type(
-        &git,
-        first_width,
-        second_width,
-        &format!("GIT {label}CRATE"),
-    );
+    crate_list_type(git, first_width, second_width, &format!("GIT {label}CRATE"));
 }
 
-fn list_projects(crate_list: &CrateList) {
-    let lock_files = crate_list.cargo_lock_files().paths();
+fn list_projects(lock_files: &[PathBuf]) {
     println!(
         "{}",
         format!("Total detected projects: {}", lock_files.len()).blue()
