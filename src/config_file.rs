@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, FileType};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -214,32 +214,49 @@ impl ConfigFile {
         let mut cargo_lock_files = CargoLockFiles::new();
         // Use symlink_metadata so we don't follow symlinks when checking
         // existence/type
-        let Ok(sym_meta) = path.symlink_metadata() else {
-            return Ok(cargo_lock_files);
-        };
-        if sym_meta.is_symlink() {
-            return Ok(cargo_lock_files);
+        if let Ok(sym_meta) = path.symlink_metadata() {
+            self.collect_cargo_locks(path, sym_meta.file_type(), &mut cargo_lock_files)?;
+        }
+        Ok(cargo_lock_files)
+    }
+
+    /// add Cargo.lock files found at or below `path`. The type of every entry
+    /// comes from its directory listing, which on most platforms needs no extra
+    /// file system call, so a scan over large trees stays fast
+    fn collect_cargo_locks(
+        &self,
+        path: &Path,
+        file_type: FileType,
+        cargo_lock_files: &mut CargoLockFiles,
+    ) -> Result<()> {
+        let is_lock_file =
+            file_type.is_file() && path.file_name() == Some(OsStr::new("Cargo.lock"));
+        // only folders and Cargo.lock files matter, any other file needs no
+        // further check
+        if file_type.is_symlink() || !(file_type.is_dir() || is_lock_file) {
+            return Ok(());
         }
         if self.need_to_be_ignored(path) {
             if self.matches_ignore_entry(path) {
                 verbose!("Skipping ignored path {}", path.display());
             }
-        } else if sym_meta.is_dir() && has_ignore_marker(path) {
-            verbose!("Skipping {} holding {IGNORE_MARKER}", path.display());
-        } else if sym_meta.is_dir() {
-            let skip_target = (!self.scan_target_folder() && path.join("Cargo.toml").is_file())
+        } else if file_type.is_dir() {
+            let listing = DirListing::read(path)
+                .context("failed to read directory while trying to find cargo.toml")?;
+            if listing.has_ignore_marker {
+                verbose!("Skipping {} holding {IGNORE_MARKER}", path.display());
+                return Ok(());
+            }
+            let skip_target = (!self.scan_target_folder() && listing.has_manifest)
                 .then(|| self.resolved_target_dir(path))
                 .filter(|target| is_cargo_target_dir(target));
-            for entry in fs::read_dir(path)
-                .context("failed to read directory while trying to find cargo.toml")?
-            {
-                let entry_path = entry?.path();
+            for (entry_path, entry_type) in listing.entries {
                 if skip_target.as_ref() == Some(&entry_path) {
                     continue;
                 }
-                cargo_lock_files.append(self.list_cargo_locks(&entry_path)?);
+                self.collect_cargo_locks(&entry_path, entry_type, cargo_lock_files)?;
             }
-        } else if sym_meta.is_file() && path.file_name() == Some(OsStr::new("Cargo.lock")) {
+        } else {
             // a project is stale when nothing inside it changed since the
             // cutoff
             let stale_project = self.stale_cutoff().is_some_and(|cutoff| {
@@ -253,7 +270,7 @@ impl ConfigFile {
                 cargo_lock_files.add_path(path.to_path_buf());
             }
         }
-        Ok(cargo_lock_files)
+        Ok(())
     }
 
     /// target directory cargo uses for the project
@@ -272,18 +289,31 @@ impl ConfigFile {
         let Ok(sym_meta) = path.symlink_metadata() else {
             return Ok(());
         };
-        if sym_meta.is_symlink()
-            || !sym_meta.is_dir()
-            || self.need_to_be_ignored(path)
-            || has_ignore_marker(path)
-        {
+        self.collect_target_dirs(path, sym_meta.file_type(), only_stale_since, target_dirs)
+    }
+
+    /// walk for [`Self::project_target_dirs`] with the type of `path` taken
+    /// from its parent listing
+    fn collect_target_dirs(
+        &self,
+        path: &Path,
+        file_type: FileType,
+        only_stale_since: Option<SystemTime>,
+        target_dirs: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        if !file_type.is_dir() || self.need_to_be_ignored(path) {
+            return Ok(());
+        }
+        let listing = DirListing::read(path)
+            .context("failed to read directory while trying to find target folders")?;
+        if listing.has_ignore_marker {
             return Ok(());
         }
         // a directory holding a manifest is a project, so ask cargo config
         // where its build output goes instead of assuming a folder
         // named target
         let mut resolved_target = None;
-        if path.join("Cargo.toml").is_file() {
+        if listing.has_manifest {
             let target = self.resolved_target_dir(path);
             if is_cargo_target_dir(&target) {
                 if only_stale_since.is_none_or(|cutoff| !modified_since(&target, cutoff)) {
@@ -292,14 +322,11 @@ impl ConfigFile {
                 resolved_target = Some(target);
             }
         }
-        for entry in fs::read_dir(path)
-            .context("failed to read directory while trying to find target folders")?
-        {
-            let entry_path = entry?.path();
+        for (entry_path, entry_type) in listing.entries {
             if resolved_target.as_ref() == Some(&entry_path) {
                 continue;
             }
-            self.project_target_dirs(&entry_path, only_stale_since, target_dirs)?;
+            self.collect_target_dirs(&entry_path, entry_type, only_stale_since, target_dirs)?;
         }
         Ok(())
     }
@@ -361,8 +388,42 @@ const IGNORE_MARKER: &str = ".cargo-trim-ignore";
 
 /// check if folder holds the ignore marker, checked only for folders so files
 /// do not cost an extra lookup
-fn has_ignore_marker(dir: &Path) -> bool {
-    dir.join(IGNORE_MARKER).symlink_metadata().is_ok()
+/// entries of one directory with their types, plus what the walk needs to
+/// know about the directory itself, read from the listing instead of asking the
+/// file system for each name
+struct DirListing {
+    entries: Vec<(PathBuf, FileType)>,
+    /// directory holds [`IGNORE_MARKER`], of any type
+    has_ignore_marker: bool,
+    /// directory holds a Cargo.toml file, or a link to one
+    has_manifest: bool,
+}
+
+impl DirListing {
+    fn read(dir: &Path) -> Result<Self> {
+        let mut listing = Self {
+            entries: Vec::new(),
+            has_ignore_marker: false,
+            has_manifest: false,
+        };
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            // an entry gone since listing is skipped, as before
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let entry_path = entry.path();
+            let file_name = entry.file_name();
+            if file_name == IGNORE_MARKER {
+                listing.has_ignore_marker = true;
+            } else if file_name == "Cargo.toml" {
+                listing.has_manifest = file_type.is_file()
+                    || (file_type.is_symlink() && entry_path.is_file());
+            }
+            listing.entries.push((entry_path, file_type));
+        }
+        Ok(listing)
+    }
 }
 
 /// ignore entry which is a relative or absolute path, stored as plain string in

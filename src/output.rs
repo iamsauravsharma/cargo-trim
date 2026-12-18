@@ -1,10 +1,13 @@
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::color::Paint as _;
 
 static DRY_RUN: AtomicBool = AtomicBool::new(false);
 static QUIET: AtomicBool = AtomicBool::new(false);
 static VERBOSE: AtomicBool = AtomicBool::new(false);
+static START: OnceLock<Instant> = OnceLock::new();
 
 /// Set output from the dry run, quiet and verbose flags, quiet and verbose
 /// cannot both be set
@@ -12,6 +15,12 @@ pub(crate) fn set(dry_run: bool, quiet: bool, verbose: bool) {
     DRY_RUN.store(dry_run, Ordering::Relaxed);
     QUIET.store(quiet, Ordering::Relaxed);
     VERBOSE.store(verbose, Ordering::Relaxed);
+    START.get_or_init(Instant::now);
+}
+
+/// Time passed since output was set, shown before every [`verbose`] line
+pub(crate) fn elapsed() -> Duration {
+    START.get_or_init(Instant::now).elapsed()
 }
 
 /// `Dry run: ` marker put before every [`info`] and [`outcome`] line under dry
@@ -64,7 +73,10 @@ macro_rules! verbose {
         if $crate::output::is_verbose() {
             eprintln!(
                 "{} {}",
-                $crate::color::PaintErr::dimmed(&"[verbose]"),
+                $crate::color::PaintErr::dimmed(&format!(
+                    "[verbose {:>8.3}s]",
+                    $crate::output::elapsed().as_secs_f64()
+                )),
                 format_args!($($arg)*)
             );
         }

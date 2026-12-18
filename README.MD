@@ -27,7 +27,8 @@ cargo trim -x                  # remove them
 
 Add `-n` (`--dry-run`) to any command which changes something (cleaning, `git`, `registry`,
 `target`, `gc`, `update`, `set` and `unset`) to see what would happen without changing anything.
-Add `-v` (`--verbose`) to print details to standard error, or `-q` (`--quiet`) to print only
+Add `-v` (`--verbose`) to print details to standard error, each with the time since start and
+a final line with the total run time, or `-q` (`--quiet`) to print only
 results, warnings and errors.
 
 ### Terms

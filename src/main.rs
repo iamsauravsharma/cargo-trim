@@ -27,6 +27,11 @@ fn main() -> Result<()> {
     }
 
     let command = command::Command::parse_from(command_args);
-    command.run()?;
-    Ok(())
+    let result = command.run();
+    output::verbose!(
+        "{} in {:.3}s",
+        if result.is_ok() { "Finished" } else { "Failed" },
+        output::elapsed().as_secs_f64()
+    );
+    result
 }
